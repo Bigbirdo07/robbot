@@ -1,0 +1,33 @@
+# --- Secrets / private data (NEVER commit) ---
+credentials/*.json
+robbot_config.json
+.env
+
+# --- Local user data ---
+master.csv
+samples/*.csv
+
+# --- Generated reports / plots ---
+reports/
+crash_report*.html
+crash_*.png
+*.png
+
+# --- Python ---
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+.python-version
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# --- Streamlit local cache ---
+.streamlit/secrets.toml
