@@ -5,6 +5,9 @@ setlocal
 
 cd /d "%~dp0"
 
+if "%ROBBOT_HOME%"=="" set "ROBBOT_HOME=%USERPROFILE%\robbot"
+echo Using ROBBOT_HOME=%ROBBOT_HOME%
+
 REM Find Python
 where python >nul 2>nul
 if %ERRORLEVEL% neq 0 (
@@ -43,8 +46,10 @@ if %ERRORLEVEL% neq 0 (
     exit /b 1
 )
 
-if not exist "credentials" mkdir credentials
-if not exist "reports" mkdir reports
+if not exist "%ROBBOT_HOME%" mkdir "%ROBBOT_HOME%"
+if not exist "%ROBBOT_HOME%\credentials" mkdir "%ROBBOT_HOME%\credentials"
+if not exist "%ROBBOT_HOME%\reports" mkdir "%ROBBOT_HOME%\reports"
+if not exist "%ROBBOT_HOME%\samples" mkdir "%ROBBOT_HOME%\samples"
 
 echo.
 echo ----------------------------------------
@@ -52,7 +57,7 @@ echo   Robbot setup complete!
 echo ----------------------------------------
 echo Next steps:
 echo   1. Drop your shared Google service-account JSON into:
-echo        credentials\credentials.json
+echo        %ROBBOT_HOME%\credentials\credentials.json
 echo   2. Launch the app:
 echo        run.bat
 echo.

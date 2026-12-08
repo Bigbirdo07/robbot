@@ -12,10 +12,17 @@ import os
 # Repo paths (portable — no hardcoded /Users/... here)
 # -----------------------------------------------------------------------------
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CREDENTIALS_DIR = os.path.join(REPO_ROOT, "credentials")
-REPORTS_DIR = os.path.join(REPO_ROOT, "reports")
-SAMPLES_DIR = os.path.join(REPO_ROOT, "samples")
-DATA_DIR = REPO_ROOT  # master.csv lives at the root, alongside ATI uploads
+
+# Local runtime workspace (where generated/user files are stored).
+# Defaults to ~/robbot so a fresh download can behave like a local app install.
+ENV_HOME_VAR = "ROBBOT_HOME"
+DEFAULT_HOME_DIR = os.path.join(os.path.expanduser("~"), "robbot")
+HOME_DIR = os.path.abspath(os.environ.get(ENV_HOME_VAR, DEFAULT_HOME_DIR))
+
+CREDENTIALS_DIR = os.path.join(HOME_DIR, "credentials")
+REPORTS_DIR = os.path.join(HOME_DIR, "reports")
+SAMPLES_DIR = os.path.join(HOME_DIR, "samples")
+DATA_DIR = HOME_DIR  # master.csv lives in the local workspace
 
 # -----------------------------------------------------------------------------
 # Shared Google Sheet — all colleagues read/write the same sheet
@@ -79,6 +86,8 @@ def credentials_exist() -> bool:
 
 
 def ensure_dirs() -> None:
-    """Make sure the runtime folders exist (credentials/, reports/)."""
+    """Make sure the runtime folders exist in ROBBOT_HOME."""
+    os.makedirs(HOME_DIR, exist_ok=True)
     os.makedirs(CREDENTIALS_DIR, exist_ok=True)
     os.makedirs(REPORTS_DIR, exist_ok=True)
+    os.makedirs(SAMPLES_DIR, exist_ok=True)

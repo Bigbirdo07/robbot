@@ -40,9 +40,14 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import gspread
 from google.oauth2.service_account import Credentials
-from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.model_selection import StratifiedKFold
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import classification_report
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    roc_auc_score,
+)
 from xgboost import XGBClassifier
 import shap
 import base64
@@ -258,15 +263,136 @@ def preprocess_data(df):
 # =============================================================================
 # MODEL TRAINING
 # =============================================================================
+def _rf_template(n_samples):
+    return RandomForestClassifier(
+        n_estimators=200,
+        max_depth=min(6, max(2, n_samples // 10)),
+        min_samples_leaf=max(1, n_samples // 20),
+        class_weight='balanced',
+        random_state=42,
+        n_jobs=-1,
+    )
+
+
+def _xgb_template(n_samples):
+    return XGBClassifier(
+        n_estimators=200,
+        max_depth=min(6, max(2, n_samples // 10)),
+        learning_rate=0.1,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        reg_alpha=0.1,
+        reg_lambda=1.0,
+        random_state=42,
+        n_jobs=-1,
+        eval_metric='mlogloss',
+        verbosity=0,
+    )
+
+
+def _cv_evaluate(model_factory, X, y, feature_names, cv, sample_weight=None,
+                 top_k=5):
+    """
+    One stratified CV pass: fold scores, out-of-fold predictions, and how often
+    each feature lands in that fold's top-k importances.
+    """
+    classes = sorted(y.unique().tolist())
+    class_to_idx = {c: i for i, c in enumerate(classes)}
+    n = len(y)
+    oof_pred = np.full(n, -1, dtype=int)
+    oof_proba = np.zeros((n, len(classes)), dtype=float)
+    fold_acc, fold_auc = [], []
+    top_counts = {name: 0 for name in feature_names}
+
+    y_arr = y.to_numpy() if hasattr(y, "to_numpy") else np.asarray(y)
+    X_values = X
+
+    for train_idx, test_idx in cv.split(X_values, y_arr):
+        model = model_factory()
+        X_train, X_test = X_values.iloc[train_idx], X_values.iloc[test_idx]
+        y_train, y_test = y_arr[train_idx], y_arr[test_idx]
+
+        fit_kwargs = {}
+        if sample_weight is not None:
+            fit_kwargs["sample_weight"] = sample_weight[train_idx]
+        model.fit(X_train, y_train, **fit_kwargs)
+
+        pred = model.predict(X_test)
+        proba = model.predict_proba(X_test)
+        oof_pred[test_idx] = pred
+
+        # Align proba columns to global class order (handles missing class in fold)
+        model_classes = list(model.classes_)
+        for local_j, cls in enumerate(model_classes):
+            oof_proba[test_idx, class_to_idx[int(cls)]] = proba[:, local_j]
+
+        fold_acc.append(accuracy_score(y_test, pred))
+        try:
+            # Need at least 2 classes in the fold for AUC
+            if len(np.unique(y_test)) >= 2 and proba.shape[1] >= 2:
+                fold_auc.append(
+                    roc_auc_score(
+                        y_test, proba,
+                        multi_class="ovr",
+                        labels=model_classes,
+                        average="macro",
+                    )
+                )
+            else:
+                fold_auc.append(np.nan)
+        except ValueError:
+            fold_auc.append(np.nan)
+
+        if hasattr(model, "feature_importances_"):
+            order = np.argsort(model.feature_importances_)[::-1][:top_k]
+            for idx in order:
+                top_counts[feature_names[idx]] += 1
+
+    fold_acc = np.asarray(fold_acc, dtype=float)
+    fold_auc = np.asarray(fold_auc, dtype=float)
+    auc_mean = float(np.nanmean(fold_auc)) if np.any(~np.isnan(fold_auc)) else 0.0
+    auc_std = float(np.nanstd(fold_auc)) if np.any(~np.isnan(fold_auc)) else 0.0
+    # Keep a finite array for .mean() callers (NaN folds → auc_mean placeholder)
+    auc_for_mean = fold_auc.copy()
+    auc_for_mean[np.isnan(auc_for_mean)] = auc_mean
+
+    cm = confusion_matrix(y_arr, oof_pred, labels=classes)
+    n_folds = cv.get_n_splits()
+    stability = sorted(
+        (
+            {
+                "name": name,
+                "top_k_hits": int(hits),
+                "top_k_rate": float(hits) / float(n_folds),
+            }
+            for name, hits in top_counts.items()
+            if hits > 0
+        ),
+        key=lambda r: (-r["top_k_hits"], r["name"]),
+    )
+
+    return {
+        "acc": fold_acc,
+        "auc": auc_for_mean,
+        "auc_mean": auc_mean,
+        "auc_std": auc_std,
+        "oof_pred": oof_pred,
+        "oof_proba": oof_proba,
+        "confusion_matrix": cm,
+        "confusion_labels": classes,
+        "driver_stability": stability[:15],
+        "n_folds": n_folds,
+    }
+
+
 def train_models(X, y, feature_names):
     """
     Train Random Forest and XGBoost with cross-validation.
 
     The model with the higher mean ROC AUC is selected as the primary model
     for SHAP analysis and reporting. Both models' scores are retained for
-    comparison.
-
-    Returns dict with both models' scores plus best_* keys for the winner.
+    comparison. Also stores out-of-fold confusion and top-driver stability for
+    the winning model.
     """
     print("\n" + "=" * 60)
     print("MODEL TRAINING")
@@ -274,7 +400,8 @@ def train_models(X, y, feature_names):
 
     n_samples = len(y)
     n_classes = y.nunique()
-    min_class_count = y.value_counts().min()
+    min_class_count = int(y.value_counts().min())
+    underpowered = min_class_count < 5 or n_samples < 30
 
     # Adaptive CV folds
     if min_class_count < 5:
@@ -292,82 +419,74 @@ def train_models(X, y, feature_names):
 
     # --- Random Forest ---
     print(f"\nTraining Random Forest ({n_folds}-fold stratified CV)...")
-    rf = RandomForestClassifier(
-        n_estimators=200,
-        max_depth=min(6, max(2, n_samples // 10)),
-        min_samples_leaf=max(1, n_samples // 20),
-        class_weight='balanced',
-        random_state=42,
-        n_jobs=-1
+    rf_cv = _cv_evaluate(
+        lambda: _rf_template(n_samples), X, y, feature_names, cv
     )
-    rf_acc = cross_val_score(rf, X, y, cv=cv, scoring='accuracy')
-    rf_auc = cross_val_score(rf, X, y, cv=cv, scoring='roc_auc_ovr')
+    rf = _rf_template(n_samples)
     rf.fit(X, y)
+    rf_acc, rf_auc = rf_cv["acc"], rf_cv["auc"]
 
     print(f"  Accuracy:  {rf_acc.mean():.3f} (+/- {rf_acc.std():.3f})")
-    print(f"  ROC AUC:   {rf_auc.mean():.3f} (+/- {rf_auc.std():.3f})")
+    print(f"  ROC AUC:   {rf_cv['auc_mean']:.3f} (+/- {rf_cv['auc_std']:.3f})")
 
     # --- XGBoost ---
     print(f"\nTraining XGBoost ({n_folds}-fold stratified CV)...")
-
-    # Compute class weights for XGBoost (equivalent to class_weight='balanced')
     class_counts = y.value_counts()
     total = len(y)
-    sample_weights = y.map(lambda c: total / (n_classes * class_counts[c])).values
+    sample_weights = y.map(
+        lambda c: total / (n_classes * class_counts[c])
+    ).to_numpy()
 
-    xgb = XGBClassifier(
-        n_estimators=200,
-        max_depth=min(6, max(2, n_samples // 10)),
-        learning_rate=0.1,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        reg_alpha=0.1,
-        reg_lambda=1.0,
-        random_state=42,
-        n_jobs=-1,
-        eval_metric='mlogloss',
-        verbosity=0,
+    xgb_cv = _cv_evaluate(
+        lambda: _xgb_template(n_samples),
+        X, y, feature_names, cv,
+        sample_weight=sample_weights,
     )
-    xgb_acc = cross_val_score(
-        xgb, X, y, cv=cv, scoring='accuracy',
-        params={'sample_weight': sample_weights})
-    xgb_auc = cross_val_score(
-        xgb, X, y, cv=cv, scoring='roc_auc_ovr',
-        params={'sample_weight': sample_weights})
+    xgb = _xgb_template(n_samples)
     xgb.fit(X, y, sample_weight=sample_weights)
+    xgb_acc, xgb_auc = xgb_cv["acc"], xgb_cv["auc"]
 
     print(f"  Accuracy:  {xgb_acc.mean():.3f} (+/- {xgb_acc.std():.3f})")
-    print(f"  ROC AUC:   {xgb_auc.mean():.3f} (+/- {xgb_auc.std():.3f})")
+    print(f"  ROC AUC:   {xgb_cv['auc_mean']:.3f} (+/- {xgb_cv['auc_std']:.3f})")
 
     # --- Pick best model by AUC ---
-    rf_mean_auc = rf_auc.mean()
-    xgb_mean_auc = xgb_auc.mean()
+    rf_mean_auc = rf_cv["auc_mean"]
+    xgb_mean_auc = xgb_cv["auc_mean"]
 
     if xgb_mean_auc > rf_mean_auc:
-        best_name = 'XGBoost'
+        best_name = "XGBoost"
         best_model = xgb
         best_acc = xgb_acc
         best_auc = xgb_auc
+        best_cv = xgb_cv
     else:
-        best_name = 'Random Forest'
+        best_name = "Random Forest"
         best_model = rf
         best_acc = rf_acc
         best_auc = rf_auc
+        best_cv = rf_cv
 
     print(f"\n  >>> Best model: {best_name} "
-          f"(AUC {best_auc.mean():.3f} vs {min(rf_mean_auc, xgb_mean_auc):.3f})")
+          f"(AUC {best_cv['auc_mean']:.3f} vs "
+          f"{min(rf_mean_auc, xgb_mean_auc):.3f})")
 
     return {
-        'rf_model': rf, 'rf_acc': rf_acc, 'rf_auc': rf_auc,
-        'xgb_model': xgb, 'xgb_acc': xgb_acc, 'xgb_auc': xgb_auc,
-        'best_name': best_name,
-        'best_model': best_model,
-        'best_acc': best_acc,
-        'best_auc': best_auc,
-        'feature_names': feature_names,
-        'class_labels': sorted(y.unique().tolist()),
-        'X': X,
-        'y': y,
+        "rf_model": rf, "rf_acc": rf_acc, "rf_auc": rf_auc,
+        "xgb_model": xgb, "xgb_acc": xgb_acc, "xgb_auc": xgb_auc,
+        "best_name": best_name,
+        "best_model": best_model,
+        "best_acc": best_acc,
+        "best_auc": best_auc,
+        "feature_names": feature_names,
+        "class_labels": sorted(y.unique().tolist()),
+        "X": X,
+        "y": y,
+        "confusion_matrix": best_cv["confusion_matrix"],
+        "confusion_labels": best_cv["confusion_labels"],
+        "driver_stability": best_cv["driver_stability"],
+        "n_folds": best_cv["n_folds"],
+        "underpowered": underpowered,
+        "min_class_count": min_class_count,
     }
 
 
@@ -766,114 +885,6 @@ def _create_model_agreement_chart(results, importance_df):
                     '\u2713', fontsize=14, color=_PALETTE['success'],
                     va='center', fontweight='bold')
 
-    plt.tight_layout()
-    return fig
-
-
-def _create_risk_threshold_chart(results, importance_df):
-    """Risk gauge chart showing green/yellow/red zones for each top chemical
-    based on observed concentration ranges across Run Quality scores."""
-    _apply_chart_style()
-    X = results['X']
-    y = results['y']
-    top_features = [f for f in importance_df['Feature'].head(8) if f in X.columns]
-    if not top_features:
-        return None
-
-    rq_scores = sorted(y.unique())
-    best_rq = max(rq_scores)
-    worst_rq = min(rq_scores)
-
-    n = len(top_features)
-    fig, axes = plt.subplots(n, 1, figsize=(10, 1.8 * n + 1))
-    if n == 1:
-        axes = [axes]
-
-    for i, feat in enumerate(top_features):
-        ax = axes[i]
-        feat_vals = X[feat]
-        global_min = feat_vals.min()
-        global_max = feat_vals.max()
-        span = global_max - global_min
-        if span == 0:
-            span = 1
-
-        # Compute correlation direction
-        corr = np.corrcoef(feat_vals.values, y.values.astype(float))[0, 1]
-
-        # Ranges per RQ group
-        good_vals = X.loc[y == best_rq, feat]
-        bad_vals = X.loc[y == worst_rq, feat]
-
-        # Determine zone boundaries using quartiles
-        if corr < -0.1:
-            # Higher = worse: green zone is low values, red zone is high
-            green_upper = good_vals.quantile(0.75)
-            red_lower = bad_vals.quantile(0.25)
-            direction_label = "Lower is better"
-        elif corr > 0.1:
-            # Higher = better: green zone is high values, red zone is low
-            green_upper = good_vals.quantile(0.75)
-            red_lower = bad_vals.quantile(0.25)
-            direction_label = "Higher is better"
-        else:
-            green_upper = good_vals.median()
-            red_lower = bad_vals.median()
-            direction_label = "No clear trend"
-
-        # Draw the full bar
-        ax.barh(0, span, left=global_min, height=0.5,
-                color='#f0f0f0', edgecolor='#ddd', linewidth=0.5)
-
-        if corr < -0.1:
-            # Green on left, yellow in middle, red on right
-            ax.barh(0, max(green_upper - global_min, 0), left=global_min,
-                    height=0.5, color='#a9dfbf', alpha=0.8)
-            if red_lower < global_max:
-                ax.barh(0, global_max - red_lower, left=red_lower,
-                        height=0.5, color='#f5b7b1', alpha=0.8)
-            mid_start = green_upper
-            mid_width = max(red_lower - green_upper, 0)
-            if mid_width > 0:
-                ax.barh(0, mid_width, left=mid_start,
-                        height=0.5, color='#fdebd0', alpha=0.8)
-        elif corr > 0.1:
-            # Red on left, yellow in middle, green on right
-            ax.barh(0, max(red_lower - global_min, 0), left=global_min,
-                    height=0.5, color='#f5b7b1', alpha=0.8)
-            if green_upper > red_lower:
-                mid_width = green_upper - red_lower
-                ax.barh(0, mid_width, left=red_lower,
-                        height=0.5, color='#fdebd0', alpha=0.8)
-            right_start = max(green_upper, red_lower)
-            ax.barh(0, global_max - right_start, left=right_start,
-                    height=0.5, color='#a9dfbf', alpha=0.8)
-        else:
-            ax.barh(0, span, left=global_min, height=0.5,
-                    color='#f0f0f0', alpha=0.8)
-
-        # Mark the overall median
-        median_val = feat_vals.median()
-        ax.axvline(median_val, color=_PALETTE['primary'], linewidth=2,
-                   linestyle='-', zorder=5)
-        ax.text(median_val, 0.35, f' {median_val:.2f}',
-                fontsize=8, color=_PALETTE['primary'], va='bottom')
-
-        ax.set_xlim(global_min - span * 0.05, global_max + span * 0.15)
-        ax.set_yticks([])
-        ax.set_title(f'{feat}  ({direction_label})', fontsize=10,
-                     fontweight='bold', loc='left', pad=2)
-        ax.tick_params(axis='x', labelsize=8)
-        ax.spines['left'].set_visible(False)
-
-        # Legend labels on first row only
-        if i == 0:
-            ax.text(global_max + span * 0.02, 0, 'Green = target range\n'
-                    'Yellow = caution\nRed = risk zone',
-                    fontsize=7, color='#666', va='center')
-
-    fig.suptitle('Chemical Risk Thresholds — Actionable Target Ranges',
-                 fontsize=14, fontweight='bold', y=1.0)
     plt.tight_layout()
     return fig
 
@@ -1430,6 +1441,19 @@ font-size:.85em}
 background:#fafbfc}
 .shap-card h3{margin-top:0}
 .shap-card p{font-size:.9em;color:#666;margin-bottom:12px}
+.section-guide,.shap-guide{background:#f0f7ff;border:1px solid #d6eaf8;border-radius:8px;
+padding:18px 22px;margin:16px 0 20px}
+.section-guide h3,.shap-guide h3{margin:16px 0 8px;color:#1a5276;font-size:1.05em}
+.section-guide h3:first-child,.shap-guide h3:first-child{margin-top:0}
+.section-guide p,.section-guide li,.shap-guide p,.shap-guide li{color:#2c3e50;
+font-size:.95em;line-height:1.55}
+.section-guide table,.shap-guide table{width:100%;border-collapse:collapse;
+margin:10px 0 4px;font-size:.92em}
+.section-guide th,.shap-guide th{background:#eaf2f8;text-align:left;padding:8px 10px;
+border-bottom:2px solid #d5e1ec}
+.section-guide td,.shap-guide td{padding:8px 10px;border-bottom:1px solid #e8eef4;
+vertical-align:top}
+.section-guide ol,.shap-guide ol{margin:6px 0 0 18px}
 .caveat{background:#fef9e7;border-left:4px solid #D4AC0D}
 .caveat h2{color:#7D6608;border-bottom-color:#f9e79f}
 .corr-group{background:#f4f6f9;padding:10px 16px;border-radius:6px;margin:6px 0;
@@ -1438,6 +1462,50 @@ footer{text-align:center;padding:24px 0;color:#aaa;font-size:.82em;
 border-top:1px solid #eaecf0;margin-top:12px}
 code{background:#f0f0f0;padding:1px 5px;border-radius:3px;font-size:.88em}
 """
+
+
+def _section_guide(
+    what_for,
+    how_rows=None,
+    example=None,
+    how_to_use=None,
+    extra_html="",
+):
+    """Plain-language reference block reused across report sections."""
+    parts = ["<div class=\"section-guide\">", "<h3>What this section is for</h3>"]
+    if isinstance(what_for, str):
+        parts.append(f"<p>{what_for}</p>")
+    else:
+        parts.extend(f"<p>{p}</p>" for p in what_for)
+
+    if how_rows:
+        parts.append("<h3>How to read this</h3>")
+        parts.append("<table><thead><tr><th>What you see</th>"
+                     "<th>What it means</th></tr></thead><tbody>")
+        for left, right in how_rows:
+            parts.append(
+                f"<tr><td><strong>{left}</strong></td><td>{right}</td></tr>"
+            )
+        parts.append("</tbody></table>")
+
+    if example:
+        parts.append("<h3>Plain example</h3>")
+        parts.append(f"<p>{example}</p>")
+
+    if how_to_use:
+        parts.append("<h3>How to use it</h3>")
+        if isinstance(how_to_use, str):
+            parts.append(f"<p>{how_to_use}</p>")
+        else:
+            parts.append("<ol>")
+            parts.extend(f"<li>{item}</li>" for item in how_to_use)
+            parts.append("</ol>")
+
+    if extra_html:
+        parts.append(extra_html)
+
+    parts.append("</div>")
+    return "\n".join(parts)
 
 
 def generate_html_report(results, importance_df, suffix="", label="All Water Types",
@@ -1482,10 +1550,6 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
     agreement_fig = _create_model_agreement_chart(results, importance_df)
     if agreement_fig:
         images['agreement'] = _fig_to_base64(agreement_fig)
-
-    risk_fig = _create_risk_threshold_chart(results, importance_df)
-    if risk_fig:
-        images['risk'] = _fig_to_base64(risk_fig)
 
     sal_fig = _create_salinity_chart(results, conclusions)
     if sal_fig:
@@ -1606,79 +1670,163 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
         shap_html += f"""
         <div class="shap-card">
             <h3>RQ {rq} &mdash; {desc}</h3>
-            <p>Each dot represents one sample. Position right of center increases the
-            likelihood of this score; left decreases it. Color indicates the chemical's
-            measured concentration (red = high, blue = low).</p>
+            <p>Same reading rules as above &mdash; this plot is only about what pushes
+            toward or away from <strong>RQ {rq}</strong>.</p>
             <img src="data:image/png;base64,{img_b64}" alt="SHAP RQ{rq}">
         </div>"""
 
     # Optional sections
     boxplot_sec = ""
     if 'boxplots' in images:
+        boxplot_guide = _section_guide(
+            what_for=(
+                "Shows how the <strong>actual measured levels</strong> of top chemicals "
+                "differ across Run Quality scores in your labeled data &mdash; no model "
+                "guesswork, just the distribution of what was observed."
+            ),
+            how_rows=[
+                ("Each panel", "One chemical"),
+                ("Boxes (RQ0&ndash;RQ3)",
+                 "The middle 50% of values for that score; the line inside is the median"),
+                ("Whiskers / dots",
+                 "The broader spread and unusual high/low readings"),
+                ("Shift left &rarr; right",
+                 "If the boxes move up or down as RQ improves, that chemical tracks with outcome"),
+            ],
+            example=(
+                "If the Nitrate box for RQ 0 sits clearly higher than the box for RQ 3, "
+                "crash runs in this dataset tended to have higher nitrate than excellent runs."
+            ),
+            how_to_use=[
+                "Pick a chemical you already care about operationally.",
+                "Compare the RQ 0 box to the RQ 3 box first.",
+                "Use a clear shift as supporting evidence next to the model rankings &mdash; "
+                "not as a hard control limit.",
+            ],
+        )
         boxplot_sec = f"""
     <section>
         <h2>Chemical Distributions Across Run Quality</h2>
-        <p>Box plots show the spread of each top chemical at each Run Quality level.
-           A clear shift in the boxes from left to right indicates a strong relationship
-           between that chemical and run outcome.</p>
+        {boxplot_guide}
         <img src="data:image/png;base64,{images['boxplots']}" alt="Box Plots">
     </section>"""
 
     corr_sec = ""
     if 'correlation' in images:
+        corr_guide = _section_guide(
+            what_for=(
+                "Shows which top chemicals <strong>move together</strong> in this dataset. "
+                "If two chemicals are highly correlated, the model (and SHAP) may share "
+                "credit between them &mdash; they may share a source rather than act alone."
+            ),
+            how_rows=[
+                ("Cell color / number",
+                 "Near <strong>+1</strong> = rise and fall together; near "
+                 "<strong>&minus;1</strong> = when one goes up the other goes down; "
+                 "near <strong>0</strong> = little linear link"),
+                ("Row / column pair", "The relationship between those two chemicals"),
+            ],
+            example=(
+                "If Calcium and Magnesium show a dark high positive value, tanks that are "
+                "high in one are usually high in the other too &mdash; treat them as a "
+                "related pair when planning follow-up, not as two independent knobs."
+            ),
+            how_to_use=[
+                "When two top drivers are strongly linked, investigate them as a group.",
+                "Do not assume the higher-ranked of the pair is the only real cause.",
+            ],
+        )
         corr_sec = f"""
     <section>
         <h2>Chemical Correlations</h2>
-        <p>Values near +1 indicate chemicals that rise and fall together; values near
-           &minus;1 indicate an inverse relationship. Highly correlated chemicals may
-           share a common source and could be managed as a group.</p>
+        {corr_guide}
         <img src="data:image/png;base64,{images['correlation']}" alt="Correlation Heatmap">
     </section>"""
 
     caveat_sec = ""
     if conclusions['n_samples'] < 50:
+        caveat_guide = _section_guide(
+            what_for=(
+                f"This run used <strong>{conclusions['n_samples']} labeled samples</strong>. "
+                "With fewer than 50 observations, rankings and patterns should be treated as "
+                "<strong>working hypotheses</strong>, not confirmed hatchery rules."
+            ),
+            how_rows=[
+                ("Small n", "Fold scores and top chemicals can bounce when you add a few rows"),
+                ("Re-run later",
+                 "As more Run Quality labels arrive, stable trends should keep showing up"),
+            ],
+            how_to_use=(
+                "Use this report to prioritize what to watch and discuss &mdash; then confirm "
+                "with operations knowledge before changing water protocols."
+            ),
+        )
         caveat_sec = f"""
     <section class="caveat">
         <h2>Data Limitations</h2>
-        <p>This analysis is based on <strong>{conclusions['n_samples']} samples</strong>.
-           With fewer than 50 observations, the patterns identified should be treated as
-           working hypotheses rather than confirmed findings. As additional data is
-           collected, re-running this analysis will reveal which trends are stable.</p>
-    </section>"""
-
-    risk_sec = ""
-    if 'risk' in images:
-        risk_sec = f"""
-    <section>
-        <h2>Actionable Chemical Thresholds</h2>
-        <p>Each bar shows the observed range for a chemical. <strong style="color:#27AE60">Green</strong>
-           is the target range (seen in best runs), <strong style="color:#E67E22">yellow</strong> is
-           caution, and <strong style="color:#C0392B">red</strong> is the risk zone (seen in worst runs).
-           The blue line marks the overall median.</p>
-        <img src="data:image/png;base64,{images['risk']}" alt="Risk Thresholds">
+        {caveat_guide}
     </section>"""
 
     pdp_sec = ""
     if 'pdp' in images:
+        pdp_guide = _section_guide(
+            what_for=(
+                "Estimates what happens to the model&rsquo;s <em>expected</em> Run Quality "
+                "as one chemical rises, while other chemistry is held roughly constant. "
+                "It is a &ldquo;what if we only change this dial?&rdquo; view from the model."
+            ),
+            how_rows=[
+                ("Horizontal axis", "Concentration of that chemical"),
+                ("Vertical axis", "Expected Run Quality from the model (higher = better)"),
+                ("Rising curve", "Higher levels of this chemical associate with better predicted RQ"),
+                ("Falling curve", "Higher levels associate with worse predicted RQ"),
+                ("Tick marks at bottom", "Where your real samples actually sit"),
+            ],
+            example=(
+                "If the Salinity curve slopes down as PSU increases, the model expects "
+                "worse run quality at higher salinity in this dataset &mdash; especially "
+                "in the range where most tick marks cluster."
+            ),
+            how_to_use=[
+                "Trust the shape mainly inside the tick-mark range (where you have data).",
+                "Treat steep slopes outside sparse data as less reliable.",
+                "Pair with the box plots and SHAP section before acting.",
+            ],
+        )
         pdp_sec = f"""
     <section>
         <h2>Chemical Effect Curves (Partial Dependence)</h2>
-        <p>These curves show what happens to the <em>expected</em> Run Quality score as
-           a single chemical increases, while holding everything else constant. A rising
-           curve means higher concentrations improve outcomes; a falling curve means they
-           hurt. The tick marks along the bottom show where actual samples fall.</p>
+        {pdp_guide}
         <img src="data:image/png;base64,{images['pdp']}" alt="Partial Dependence Plots">
     </section>"""
 
     agreement_sec = ""
     if 'agreement' in images:
+        agreement_guide = _section_guide(
+            what_for=(
+                "Compares how <strong>Random Forest</strong> and <strong>XGBoost</strong> "
+                "rank the same top chemicals. When both models agree, the driver is more "
+                "trustworthy; when they disagree, treat that chemical as less settled."
+            ),
+            how_rows=[
+                ("Each row", "One chemical"),
+                ("Two bars", "Relative importance from each model (normalized)"),
+                ("\u2713 mark", "Both models strongly agree this chemical matters"),
+            ],
+            example=(
+                "If Nitrate has two long bars and a check mark, both models see it as "
+                "important. If one bar is long and the other short, that ranking is less "
+                "stable &mdash; dig into SHAP and the box plots before acting on it alone."
+            ),
+            how_to_use=[
+                "Start with chemicals that have a check mark or similar bar lengths.",
+                "Use disagreements as a cue to verify with the raw distributions, not to ignore them.",
+            ],
+        )
         agreement_sec = f"""
     <section>
         <h2>Model Agreement</h2>
-        <p>This chart compares how both Random Forest and XGBoost rank the top chemicals.
-           When both models assign similar importance, the finding is more trustworthy.
-           A <strong style="color:#27AE60">\u2713</strong> marks chemicals where both
-           models strongly agree.</p>
+        {agreement_guide}
         <img src="data:image/png;base64,{images['agreement']}" alt="Model Agreement">
     </section>"""
 
@@ -1851,12 +1999,37 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
         </p>
 """
 
+        salinity_guide = _section_guide(
+            what_for=(
+                "Salinity (PSU) gets its own spotlight because hatcheries often watch it "
+                "closely. This section answers: <em>in this labeled dataset, does salinity "
+                "appear to line up with better or worse run quality?</em>"
+            ),
+            how_rows=[
+                ("Bottom line box", "Plain-language takeaway from Low / Moderate / High PSU bands"),
+                ("Importance rank",
+                 "Where salinity sits among all chemistry features for the trained model"),
+                ("Left chart",
+                 "Each dot is one run at its salinity; diamonds are mean PSU per RQ"),
+                ("Right chart",
+                 "Within each PSU band, the mix of Crash / Poor / Acceptable / Excellent"),
+                ("Tables below",
+                 "Category &rarr; outcomes, and the flip: outcome &rarr; average salinity"),
+            ],
+            example=(
+                "If High PSU shows more crashes and a lower mean RQ than Moderate PSU, "
+                "salinity bands in this dataset are associated with outcome differences "
+                "&mdash; still a pattern to investigate, not a proven cause."
+            ),
+            how_to_use=[
+                "Read the bottom line first, then check the right-hand stacked bars.",
+                "Confirm the pattern in the two tables before changing salinity targets.",
+            ],
+        )
         salinity_sec = f"""
     <section>
         <h2>Salinity Spotlight</h2>
-        <p>Salinity is tracked separately because of its known importance to hatch
-           outcomes. This section answers: <em>does the salinity level in your water
-           appear to affect run quality?</em></p>
+        {salinity_guide}
 
         <div style="background:#f0f7ff;border-left:4px solid #2E86C1;padding:14px 18px;
                     border-radius:6px;margin:16px 0">
@@ -1956,12 +2129,34 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
                         f"<td>{chem['good_mean']:.3f}</td></tr>")
                 wt_inner += "</table></div>"
 
+            water_guide = _section_guide(
+                what_for=(
+                    "One combined model was trained on all labeled rows (water type included "
+                    "as a feature). This section splits the <em>same</em> top chemicals into "
+                    "<strong>Cultured</strong> vs <strong>Incoming</strong> so you can see "
+                    "whether the pattern shows up in both contexts."
+                ),
+                how_rows=[
+                    ("Each card", "One water type and how many samples it has"),
+                    ("Reduce / Maintain / Monitor",
+                     "Direction of the trend for that chemical within that water type"),
+                    ("Mean in worst / best runs",
+                     "Average measured level among the poorest vs best RQ rows in that slice"),
+                ],
+                example=(
+                    "If Nitrate is marked Reduce for both Cultured and Incoming, the pattern "
+                    "is broader. If it only appears for Cultured, treat it as water-type "
+                    "specific until more data says otherwise."
+                ),
+                how_to_use=[
+                    "Prefer drivers that agree across water types for hatchery-wide actions.",
+                    "Use type-specific rows to focus follow-up on that water stream.",
+                ],
+            )
             water_type_sec = f"""
     <section>
         <h2>Findings by Water Type</h2>
-        <p>The model was trained on all data combined (with water type as an input feature).
-           The table below breaks down the top chemical trends <em>separately</em> for each
-           water type, so you can see which drivers matter most in each context.</p>
+        {water_guide}
         {wt_inner}
     </section>"""
 
@@ -1999,12 +2194,37 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
                 f'alt="Focus sample vs population">'
             )
 
+        focus_guide = _section_guide(
+            what_for=(
+                f"Places one selected sample against the <strong>{label}</strong> population "
+                "used in this report. It answers: for each top chemical, is this tank "
+                "<strong>low, typical, or high</strong> compared with the others?"
+            ),
+            how_rows=[
+                ("This sample", "Measured value for that chemical"),
+                ("Population median", "Typical middle value in this report&rsquo;s population"),
+                ("P25&ndash;P75",
+                 "The middle half of the population (interquartile range)"),
+                ("Percentile",
+                 "Share of the population at or below this sample (50th = middle)"),
+                ("Band",
+                 "Bottom 25% / Middle 50% / Top 25% &mdash; a plain-language label for that percentile"),
+            ],
+            example=(
+                "If Phosphate is in the Top 25% band, this sample is higher than most tanks "
+                "in this population for phosphate. That is a descriptive flag, not proof it "
+                "caused the Run Quality score."
+            ),
+            how_to_use=[
+                "Scan for chemicals in Bottom or Top 25% first.",
+                "Cross-check those with the Key Findings and SHAP sections.",
+                "Remember unlabeled RQ rows never trained the model but can still be compared here if present in the population slice.",
+            ],
+        )
         sample_focus_sec = f"""
     <section>
         <h2>Focus Sample vs Population</h2>
-        <p>Where one selected sample sits relative to the <strong>{label}</strong> training
-           population used in this report. Percentiles answer: is this sample low, typical,
-           or high for each top chemical?</p>
+        {focus_guide}
         <div class="shap-card">
             <h3>Selected sample</h3>
             <table>
@@ -2026,10 +2246,109 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
             </tr>
             {chem_rows}
         </table>
-        <p style="font-size:.9em;color:#666">Bottom 25% = lower than most of this population;
-           Middle 50% = typical; Top 25% = higher than most. This is a descriptive comparison,
-           not a causal claim.</p>
     </section>"""
+
+    # ---- Shared reading guides for core sections ----
+    exec_guide = _section_guide(
+        what_for=(
+            "A short plain-language briefing of what this analysis run found. Read this "
+            "first; the charts below add detail and evidence."
+        ),
+        how_rows=[
+            ("Each bullet", "One main takeaway: top chemical, direction, model choice, or salinity note"),
+        ],
+        how_to_use=[
+            "Skim the bullets, then jump to Key Findings or SHAP for the chemicals named here.",
+            "If a bullet surprises you, verify it in the box plots and model-agreement chart.",
+        ],
+    )
+    dataset_guide = _section_guide(
+        what_for=(
+            "Describes the labeled dataset that trained this report: how many samples, "
+            "how many chemistry features, and how Run Quality scores are distributed."
+        ),
+        how_rows=[
+            ("Total samples", "Rows with a valid Run Quality used in training"),
+            ("Chemical features", "ICP / water parameters retained after cleaning"),
+            ("Table &amp; bar chart", "Count and share of each RQ score (0 Crash &hellip; 3 Excellent)"),
+        ],
+        example=(
+            "If most bars sit on RQ 2 and 3 with only a few RQ 0s, crash patterns will be "
+            "harder for the model to learn than excellent-run patterns."
+        ),
+        how_to_use=[
+            "Check that each RQ score you care about has enough samples before trusting fine rankings.",
+            "Rows without Run Quality never appear here &mdash; they were excluded from training.",
+        ],
+    )
+    performance_guide = _section_guide(
+        what_for=(
+            "Shows how well Random Forest and XGBoost sorted Run Quality on "
+            "<strong>held-out folds</strong> (cross-validation), and which model won. "
+            "This is a sanity check that there is a learnable pattern &mdash; not a "
+            "guarantee for the next unlabeled tank."
+        ),
+        how_rows=[
+            ("Accuracy", "Share of fold predictions that matched the true RQ"),
+            ("ROC AUC",
+             "How well the model ranks better vs worse outcomes (1.0 = perfect separation; "
+             "0.5 = no better than chance)"),
+            ("Confidence badge", "Heuristic label based on sample size and score quality"),
+            ("Primary model",
+             f"The winner ({results['best_name']}) is used for SHAP and feature rankings below"),
+        ],
+        example=(
+            "An AUC of 0.75 with Moderate confidence means the models found a useful signal, "
+            "but individual tank predictions can still be wrong &mdash; especially for rare RQ scores."
+        ),
+        how_to_use=[
+            "Use performance to decide how hard to lean on the rest of the report.",
+            "Prefer driver rankings that also show up in Model Agreement and box plots.",
+        ],
+    )
+    findings_guide = _section_guide(
+        what_for=(
+            "Turns model trends into two short action lists: chemicals that tend to look "
+            "<strong>worse when elevated</strong>, and chemicals that tend to look "
+            "<strong>better when elevated</strong>, plus groups that move together."
+        ),
+        how_rows=[
+            ("Monitor &amp; Reduce",
+             "Higher measured levels associated with poorer Run Quality in this dataset"),
+            ("Maintain &amp; Protect",
+             "Higher levels associated with better Run Quality"),
+            ("Correlated groups",
+             "Chemicals that rise/fall together &mdash; often worth managing as a set"),
+        ],
+        example=(
+            "If Nitrate appears under Monitor &amp; Reduce, crash or poor runs tended to show "
+            "higher nitrate than good runs in this data. Confirm with operations before "
+            "changing a protocol."
+        ),
+        how_to_use=[
+            "Treat these as investigation priorities, not automatic setpoints.",
+            "Cross-check each name in Feature Importance, SHAP, and the box plots.",
+        ],
+    )
+    importance_guide = _section_guide(
+        what_for=(
+            "Ranks chemicals by overall influence on the primary model&rsquo;s Run Quality "
+            "predictions (mean |SHAP|). Longer bar = more influence across the dataset."
+        ),
+        how_rows=[
+            ("Bar length", "How much that chemical moves predictions on average"),
+            ("Top of the list", "Strongest overall drivers &mdash; start here"),
+            ("Highlighted top 3", "The chemicals called out most often in the summary"),
+        ],
+        example=(
+            "If Salinity is #1, changing salinity tends to move the model&rsquo;s output more "
+            "than the other listed chemicals &mdash; for this labeled set."
+        ),
+        how_to_use=[
+            "Use this as the shortlist of what matters overall.",
+            "Open the Detailed SHAP section next to see <em>direction</em> (toward crash vs excellence).",
+        ],
+    )
 
     # ---- Assemble final HTML ----
     html = f"""<!DOCTYPE html>
@@ -2050,6 +2369,7 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
 
 <section>
     <h2>Executive Summary</h2>
+    {exec_guide}
     <div class="exec-summary">
         {exec_html}
     </div>
@@ -2057,6 +2377,7 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
 
 <section>
     <h2>Dataset Overview</h2>
+    {dataset_guide}
     <div class="metrics">
         <div class="metric"><div class="val">{conclusions['n_samples']}</div><div class="lbl">Total Samples</div></div>
         <div class="metric"><div class="val">{len(feat_names)}</div><div class="lbl">Chemical Features</div></div>
@@ -2073,6 +2394,7 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
 
 <section>
     <h2>Model Performance</h2>
+    {performance_guide}
     <div class="metrics">
         <div class="metric"><div class="val">{conclusions['accuracy']:.0%}</div><div class="lbl">Best Accuracy (CV)</div></div>
         <div class="metric"><div class="val">{conclusions['auc']:.2f}</div><div class="lbl">Best ROC AUC</div></div>
@@ -2091,6 +2413,7 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
 
 <section>
     <h2>Key Findings &amp; Recommendations</h2>
+    {findings_guide}
 
     <div class="alert-low">
         <h3>Monitor &amp; Reduce</h3>
@@ -2112,12 +2435,9 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
 
 {water_type_sec}
 
-{risk_sec}
-
 <section>
     <h2>Feature Importance</h2>
-    <p>Chemicals ranked by their overall influence on Run Quality predictions. The top three
-       drivers are highlighted. A longer bar indicates greater impact on the model's output.</p>
+    {importance_guide}
     <img src="data:image/png;base64,{images['importance']}" alt="Feature Importance">
 </section>
 
@@ -2129,9 +2449,71 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
 
 <section>
     <h2>Detailed SHAP Analysis ({results['best_name']})</h2>
-    <p>SHAP values decompose each prediction into individual chemical contributions.
-       The plots below show, for each Run Quality score, which chemicals push the
-       {results['best_name']} model toward or away from that outcome.</p>
+    <div class="shap-guide">
+        <h3>What this section is for</h3>
+        <p>The model looks at a tank&rsquo;s chemistry and associates it with a Run Quality
+           score (0 = crash &hellip; 3 = excellent). <strong>SHAP</strong> answers:
+           for this outcome, which chemicals pushed the prediction that way, and in
+           which direction?</p>
+        <p>You get <strong>one plot per RQ score</strong>. The &ldquo;RQ 0 &mdash; Total Crash&rdquo;
+           plot is only about what pushes toward or away from a crash score. The same
+           idea applies for scores 1, 2, and 3. Rankings here come from the
+           <strong>{results['best_name']}</strong> model.</p>
+
+        <h3>How to read one graph</h3>
+        <p>Think of each plot as a swarm of dots:</p>
+        <table>
+            <thead>
+                <tr><th>What you see</th><th>What it means</th></tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td><strong>Each row</strong></td>
+                    <td>One chemical (top rows are usually more important for that RQ)</td>
+                </tr>
+                <tr>
+                    <td><strong>Each dot</strong></td>
+                    <td>One real sample / tank in this dataset</td>
+                </tr>
+                <tr>
+                    <td><strong>Left &harr; right</strong></td>
+                    <td>How that chemical affected the model&rsquo;s belief in
+                        <em>this</em> RQ. Right = helped push <em>toward</em> this score;
+                        left = pushed <em>away</em> from it</td>
+                </tr>
+                <tr>
+                    <td><strong>Color</strong></td>
+                    <td>How high or low that chemical was in that sample
+                        (<strong style="color:#C0392B">red = high</strong>,
+                         <strong style="color:#2E86C1">blue = low</strong>)</td>
+                </tr>
+            </tbody>
+        </table>
+        <p>Look for patterns like: when a chemical is red (high) and those dots sit on
+           the right, high levels are associated with this RQ. If high (red) dots sit on
+           the left, high levels make this RQ <em>less</em> likely.</p>
+
+        <h3>Plain example</h3>
+        <p>On the <strong>RQ 0 (Crash)</strong> plot, if Salinity dots that are
+           <strong style="color:#C0392B">red</strong> sit mostly to the
+           <strong>right</strong>, the model has learned that higher salinity tends to
+           increase the chance of a crash score. If those red dots sit to the
+           <strong>left</strong>, higher salinity tends to reduce crash likelihood.</p>
+        <p>These are not lab &ldquo;safe limits.&rdquo; They show how this trained model
+           used chemistry on your labeled runs.</p>
+
+        <h3>How to use it without getting lost</h3>
+        <ol>
+            <li>Open the RQ you care about (usually <strong>0</strong> for crashes).</li>
+            <li>Look at the <strong>top few chemicals</strong>.</li>
+            <li>Ask only: when the color is high (red), are the dots right or left?</li>
+            <li>Treat that as a <strong>lead to investigate</strong> with hatchery
+                knowledge &mdash; not as proof that the chemical causes the outcome.</li>
+        </ol>
+        <p>The earlier &ldquo;Feature Importance&rdquo; chart says <em>what matters most
+           overall</em>. These SHAP plots say <em>how</em> those chemicals tilt each
+           specific Run Quality score.</p>
+    </div>
     {shap_html}
 </section>
 
@@ -2393,4 +2775,36 @@ def run_pipeline(df, water_type_filter=None, suffix="", label="All Water Types",
         results, importance_df, suffix=suffix, label=label,
         focus_sample=focus_sample,
     )
-    return report_path
+
+    top_drivers = []
+    if importance_df is not None and len(importance_df):
+        for _, row in importance_df.head(5).iterrows():
+            top_drivers.append({
+                "name": str(row["Feature"]),
+                "importance": float(row["Importance"]),
+            })
+
+    cm = results.get("confusion_matrix")
+    labels = results.get("confusion_labels") or []
+    confusion = None
+    if cm is not None and len(labels):
+        confusion = {
+            "labels": [f"RQ {c}" for c in labels],
+            "matrix": cm.astype(int).tolist(),
+        }
+
+    summary = {
+        "label": label,
+        "best_name": results.get("best_name"),
+        "accuracy": float(results["best_acc"].mean()) if results.get("best_acc") is not None else None,
+        "auc": float(results["best_auc"].mean()) if results.get("best_auc") is not None else None,
+        "n_samples": int(len(results["y"])) if results.get("y") is not None else 0,
+        "n_folds": int(results.get("n_folds") or 0),
+        "underpowered": bool(results.get("underpowered")),
+        "min_class_count": int(results.get("min_class_count") or 0),
+        "top_drivers": top_drivers,
+        "driver_stability": results.get("driver_stability") or [],
+        "confusion": confusion,
+        "focus_sample": focus_sample,
+    }
+    return {"report_path": report_path, "summary": summary}

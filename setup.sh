@@ -5,6 +5,10 @@ set -e
 
 cd "$(dirname "$0")"
 
+# Local workspace where user-generated files live.
+export ROBBOT_HOME="${ROBBOT_HOME:-$HOME/robbot}"
+echo "Using ROBBOT_HOME=$ROBBOT_HOME"
+
 # Find a Python 3.10+ interpreter
 if command -v python3 >/dev/null 2>&1; then
     PY=python3
@@ -36,7 +40,7 @@ echo "Installing dependencies (this may take a few minutes the first time) ..."
 python -m pip install -r requirements.txt
 
 # Make sure runtime folders exist
-mkdir -p credentials reports
+mkdir -p "$ROBBOT_HOME" "$ROBBOT_HOME/credentials" "$ROBBOT_HOME/reports" "$ROBBOT_HOME/samples"
 
 cat <<'EOF'
 
@@ -45,7 +49,7 @@ cat <<'EOF'
 ----------------------------------------
 Next steps:
   1. Drop your shared Google service-account JSON into:
-       ./credentials/credentials.json
+       $ROBBOT_HOME/credentials/credentials.json
   2. Launch the app:
        ./run.sh
 EOF

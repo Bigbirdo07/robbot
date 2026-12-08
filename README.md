@@ -19,7 +19,8 @@ It runs as a local web app — open your browser, drag in CSVs, click *Run analy
 git clone https://github.com/Bigbirdo07/robbot.git
 cd robbot
 ./setup.sh                       # one-time install (~3 min)
-# Drop credentials.json into ./credentials/  (ask Alberto for the file)
+# Robbot creates a local workspace at ~/robbot
+# Drop credentials.json into ~/robbot/credentials/  (ask Alberto for the file)
 ./run.sh                          # opens the app in your browser
 ```
 
@@ -27,8 +28,9 @@ cd robbot
 
 1. Download or `git clone` the repo.
 2. Double-click **`setup.bat`** and wait for it to finish.
-3. Drop **`credentials.json`** into the **`credentials\`** folder (ask Alberto).
-4. Double-click **`run.bat`** — your browser will open.
+3. Robbot creates a local workspace at **`%USERPROFILE%\robbot`**.
+4. Drop **`credentials.json`** into **`%USERPROFILE%\robbot\credentials\`** (ask Alberto).
+5. Double-click **`run.bat`** — your browser will open.
 
 That's it. No terminal commands needed after install.
 
@@ -77,21 +79,26 @@ files live on your disk.
 
 ## 📂 Where things live
 
+**Code location** (where you cloned/downloaded):
+
 ```
 robbot/
-├── app.py                    # Streamlit UI entry point
-├── setup.sh / setup.bat       # one-time installer
-├── run.sh / run.bat           # launches the app
-├── requirements.txt           # Python dependencies
-├── src/                       # engine code (don't edit)
-│   ├── config.py              # paths + shared sheet ID
-│   ├── ingest.py              # CSV parsing + Google Sheets sync
-│   ├── analysis.py            # public API for ML pipeline
-│   └── crash_engine.py        # ML internals (training, SHAP, report)
-├── credentials/               # YOU drop credentials.json here (gitignored)
-├── reports/                   # generated HTML reports (gitignored)
-├── master.csv                 # local cache of all uploads (gitignored)
-└── legacy/                    # old terminal scripts, kept as fallback
+├── app.py
+├── setup.sh / setup.bat
+├── run.sh / run.bat
+├── requirements.txt
+├── src/
+└── legacy/
+```
+
+**Local workspace** (auto-created, where your data lives):
+
+```
+~/robbot/                       # or %USERPROFILE%\robbot on Windows
+├── credentials/credentials.json
+├── reports/
+├── samples/
+└── master.csv
 ```
 
 ---
@@ -101,7 +108,7 @@ robbot/
 | Problem | Solution |
 |---|---|
 | `command not found: python3` | Install Python 3.10+ from python.org or `brew install python3`. |
-| Sidebar says "No Google credentials" | Drop `credentials.json` into `credentials/`. Reload the app. |
+| Sidebar says "No Google credentials" | Drop `credentials.json` into `~/robbot/credentials/` (Windows: `%USERPROFILE%\\robbot\\credentials\\`). Reload the app. |
 | `Error opening spreadsheet` | The service-account email needs view/edit access to the sheet. Ask Alberto. |
 | `Fewer than 10 labeled samples` (in Analysis tab) | You need at least 10 rows with Run Quality filled in, and at least 2 different scores. |
 | Browser doesn't auto-open | Visit [http://localhost:8501](http://localhost:8501) manually. |

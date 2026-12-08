@@ -5,6 +5,10 @@ set -e
 
 cd "$(dirname "$0")"
 
+# Default local workspace for generated files
+export ROBBOT_HOME="${ROBBOT_HOME:-$HOME/robbot}"
+mkdir -p "$ROBBOT_HOME" "$ROBBOT_HOME/credentials" "$ROBBOT_HOME/reports" "$ROBBOT_HOME/samples"
+
 if [ ! -d ".venv" ]; then
     echo "ERROR: virtual environment not found."
     echo "       Run ./setup.sh first."
