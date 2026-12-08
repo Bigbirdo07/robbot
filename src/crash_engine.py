@@ -142,9 +142,11 @@ def preprocess_data(df):
 
     Returns:
         X (pd.DataFrame): Feature matrix
-        y (pd.Series): Binary target (0=bad crash, 1=good crash)
+        y (pd.Series): Run Quality target (0-3)
         feature_names (list[str]): Feature column names
-        Returns (None, None, None) if insufficient data.
+        water_type_series (pd.Series|None): Water type labels aligned to X/y
+        meta (pd.DataFrame|None): Sample identifiers aligned to X/y
+        Returns (None, None, None, None, None) if insufficient data.
     """
     print("\n" + "=" * 60)
     print("DATA PREPROCESSING")
@@ -160,7 +162,7 @@ def preprocess_data(df):
 
     if len(df_clean) == 0:
         print("ERROR: No rows have a valid Run Quality value.")
-        return None, None, None
+        return None, None, None, None, None
 
     # Keep Run Quality as 4-class target (0, 1, 2, 3)
     y = df_clean[TARGET_COLUMN].astype(int).clip(0, 3)
@@ -174,11 +176,11 @@ def preprocess_data(df):
 
     if len(y) < 10:
         print("\nERROR: Fewer than 10 labeled samples. Cannot train a model.")
-        return None, None, None
+        return None, None, None, None, None
 
     if y.nunique() < 2:
         print("\nERROR: Only one Run Quality score present. Need at least 2 different scores.")
-        return None, None, None
+        return None, None, None, None, None
 
     # Convert element columns to numeric (handle European comma decimals)
     for col in ELEMENT_FEATURES:
@@ -240,7 +242,17 @@ def preprocess_data(df):
             .reset_index(drop=True)
         )
 
-    return X, y, retained_features, water_type_series
+    # Keep sample identifiers aligned with X/y for optional focus comparison
+    meta_cols = {}
+    for col in ID_COLUMNS + [CATEGORICAL_COLUMN]:
+        if col in df_clean.columns:
+            meta_cols[col] = (
+                df_clean[col].astype(str).str.strip().reset_index(drop=True)
+            )
+    meta_cols[TARGET_COLUMN] = y.astype(int).reset_index(drop=True)
+    meta = pd.DataFrame(meta_cols)
+
+    return X, y, retained_features, water_type_series, meta
 
 
 # =============================================================================
@@ -1230,6 +1242,144 @@ def _generate_per_water_type_findings(results, importance_df):
     return findings
 
 
+def _resolve_focus_row(meta: pd.DataFrame, focus_sample: str):
+    """
+    Find the row index of a focus sample inside the training population meta.
+
+    Matches ATI Analysis ID Number first, then Sample ID, then Tank ID.
+    Returns None if missing / ambiguous / not in this population.
+    """
+    if meta is None or meta.empty or not focus_sample:
+        return None
+    key = str(focus_sample).strip()
+    if not key:
+        return None
+
+    for col in ("ATI Analysis ID Number", "Sample ID", "ATI Tank ID number"):
+        if col not in meta.columns:
+            continue
+        mask = meta[col].astype(str).str.strip() == key
+        idxs = np.flatnonzero(mask.to_numpy())
+        if len(idxs) == 1:
+            return int(idxs[0])
+        if len(idxs) > 1 and col == "ATI Analysis ID Number":
+            # Ambiguous analysis IDs should not silently pick one row.
+            return None
+    return None
+
+
+def _position_band(percentile: float) -> str:
+    """Map a percentile (0-100) to a plain-language population band."""
+    if percentile < 25:
+        return "Bottom 25%"
+    if percentile <= 75:
+        return "Middle 50%"
+    return "Top 25%"
+
+
+def _build_sample_comparison(results, importance_df, focus_sample: str):
+    """
+    Compare one sample's chemistry to the report's training population.
+
+    Returns dict with meta + per-chemical rows, or None if the sample is not
+    in this population.
+    """
+    meta = results.get("meta")
+    X = results.get("X")
+    y = results.get("y")
+    if meta is None or X is None or y is None:
+        return None
+
+    row_idx = _resolve_focus_row(meta, focus_sample)
+    if row_idx is None:
+        return None
+
+    sample_meta = meta.iloc[row_idx]
+    sample_x = X.iloc[row_idx]
+
+    # Prefer the report's top drivers; always include Salinity when present.
+    chem_names = []
+    if importance_df is not None and len(importance_df):
+        chem_names.extend(
+            [c for c in importance_df["Feature"].head(10).tolist() if c in X.columns]
+        )
+    if "Salinity" in X.columns and "Salinity" not in chem_names:
+        chem_names.insert(0, "Salinity")
+    # Skip one-hot water-type columns in the comparison table
+    chem_names = [c for c in chem_names if not str(c).startswith("WaterType_")]
+
+    rows = []
+    for chem in chem_names:
+        pop = pd.to_numeric(X[chem], errors="coerce")
+        val = float(pd.to_numeric(sample_x[chem], errors="coerce"))
+        if pd.isna(val):
+            continue
+        valid = pop.dropna()
+        if len(valid) == 0:
+            continue
+        pct = float((valid <= val).mean() * 100.0)
+        rows.append({
+            "name": chem,
+            "value": val,
+            "median": float(valid.median()),
+            "p25": float(valid.quantile(0.25)),
+            "p75": float(valid.quantile(0.75)),
+            "min": float(valid.min()),
+            "max": float(valid.max()),
+            "percentile": pct,
+            "band": _position_band(pct),
+        })
+
+    same_rq = int((y.astype(int) == int(sample_meta[TARGET_COLUMN])).sum())
+    return {
+        "row_idx": row_idx,
+        "sample_id": str(sample_meta.get("Sample ID", "") or ""),
+        "tank_id": str(sample_meta.get("ATI Tank ID number", "") or ""),
+        "analysis_id": str(sample_meta.get("ATI Analysis ID Number", "") or ""),
+        "water_type": str(sample_meta.get(CATEGORICAL_COLUMN, "") or ""),
+        "run_quality": int(sample_meta[TARGET_COLUMN]),
+        "n_population": int(len(y)),
+        "n_same_rq": same_rq,
+        "chemicals": rows,
+    }
+
+
+def _create_sample_comparison_chart(comparison):
+    """Horizontal percentile chart: where this sample sits among the population."""
+    if not comparison or not comparison.get("chemicals"):
+        return None
+
+    _apply_chart_style()
+    chems = list(reversed(comparison["chemicals"][:10]))  # top of chart = most important
+    labels = [c["name"] for c in chems]
+    percentiles = [c["percentile"] for c in chems]
+
+    fig_h = max(3.2, 0.45 * len(chems) + 1.2)
+    fig, ax = plt.subplots(figsize=(8.5, fig_h))
+
+    y_pos = np.arange(len(chems))
+    ax.barh(y_pos, percentiles, height=0.55, color=_PALETTE["accent"],
+            edgecolor="white", linewidth=0.8, alpha=0.9)
+
+    # Reference bands
+    ax.axvspan(0, 25, color="#fdecea", alpha=0.35, zorder=0)
+    ax.axvspan(25, 75, color="#eafaf1", alpha=0.25, zorder=0)
+    ax.axvspan(75, 100, color="#fef9e7", alpha=0.35, zorder=0)
+    ax.axvline(50, color=_PALETTE["neutral"], linewidth=1, linestyle="--", alpha=0.7)
+
+    for i, pct in enumerate(percentiles):
+        ax.text(min(pct + 1.5, 96), i, f"{pct:.0f}th",
+                va="center", fontsize=9, color=_PALETTE["primary"], fontweight="bold")
+
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(labels)
+    ax.set_xlim(0, 100)
+    ax.set_xlabel("Percentile within this report's population (0 = lowest, 100 = highest)")
+    ax.set_title("Focus Sample vs Population")
+    plt.tight_layout()
+    return fig
+
+
 # -- HTML report builder -----------------------------------------------------
 
 _REPORT_CSS = """
@@ -1290,7 +1440,8 @@ code{background:#f0f0f0;padding:1px 5px;border-radius:3px;font-size:.88em}
 """
 
 
-def generate_html_report(results, importance_df, suffix="", label="All Water Types"):
+def generate_html_report(results, importance_df, suffix="", label="All Water Types",
+                         focus_sample=None):
     """Generate a self-contained, presentation-ready HTML report."""
     print("\nGenerating HTML report...")
 
@@ -1298,6 +1449,16 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
     X = results['X']
     y = results['y']
     feat_names = results['feature_names']
+
+    # Optional: locate one sample inside this report's training population
+    sample_comparison = None
+    if focus_sample:
+        sample_comparison = _build_sample_comparison(
+            results, importance_df, focus_sample
+        )
+        if sample_comparison is None:
+            print(f"  Focus sample '{focus_sample}' not found in this population "
+                  f"— skipping comparison section.")
 
     # ---- Render all figures to base64 ----
     images = {}
@@ -1333,6 +1494,10 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
     corr_fig = _create_correlation_heatmap(results, importance_df)
     if corr_fig:
         images['correlation'] = _fig_to_base64(corr_fig)
+
+    sample_fig = _create_sample_comparison_chart(sample_comparison)
+    if sample_fig:
+        images['sample_focus'] = _fig_to_base64(sample_fig)
 
     # ---- Build HTML fragments ----
     report_date = datetime.now().strftime("%B %d, %Y")
@@ -1800,6 +1965,72 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
         {wt_inner}
     </section>"""
 
+    # Focus sample vs population (optional)
+    sample_focus_sec = ""
+    if sample_comparison is not None:
+        rq_labels = {0: "Crash", 1: "Poor", 2: "Acceptable", 3: "Excellent"}
+        rq = sample_comparison["run_quality"]
+        rq_name = rq_labels.get(rq, str(rq))
+        sid = sample_comparison["sample_id"] or "—"
+        aid = sample_comparison["analysis_id"] or "—"
+        tid = sample_comparison["tank_id"] or "—"
+        wtype = sample_comparison["water_type"] or "—"
+
+        chem_rows = ""
+        for item in sample_comparison["chemicals"]:
+            chem_rows += (
+                f"<tr><td><strong>{item['name']}</strong></td>"
+                f"<td>{item['value']:.3f}</td>"
+                f"<td>{item['median']:.3f}</td>"
+                f"<td>{item['p25']:.3f} &ndash; {item['p75']:.3f}</td>"
+                f"<td>{item['percentile']:.0f}th</td>"
+                f"<td>{item['band']}</td></tr>\n"
+            )
+        if not chem_rows:
+            chem_rows = (
+                "<tr><td colspan='6' style='color:#888;font-style:italic'>"
+                "No comparable chemical values available for this sample.</td></tr>"
+            )
+
+        chart_html = ""
+        if "sample_focus" in images:
+            chart_html = (
+                f'<img src="data:image/png;base64,{images["sample_focus"]}" '
+                f'alt="Focus sample vs population">'
+            )
+
+        sample_focus_sec = f"""
+    <section>
+        <h2>Focus Sample vs Population</h2>
+        <p>Where one selected sample sits relative to the <strong>{label}</strong> training
+           population used in this report. Percentiles answer: is this sample low, typical,
+           or high for each top chemical?</p>
+        <div class="shap-card">
+            <h3>Selected sample</h3>
+            <table>
+                <tr><th>Field</th><th>Value</th></tr>
+                <tr><td>Sample ID</td><td><code>{sid}</code></td></tr>
+                <tr><td>ATI Analysis ID</td><td><code>{aid}</code></td></tr>
+                <tr><td>ATI Tank ID</td><td><code>{tid}</code></td></tr>
+                <tr><td>Water Type</td><td>{wtype}</td></tr>
+                <tr><td>Run Quality</td><td><strong>{rq}</strong> &mdash; {rq_name}
+                    ({sample_comparison['n_same_rq']} of {sample_comparison['n_population']}
+                    samples share this score)</td></tr>
+            </table>
+        </div>
+        {chart_html}
+        <table>
+            <tr>
+                <th>Chemical</th><th>This Sample</th><th>Population Median</th>
+                <th>Typical Range (P25&ndash;P75)</th><th>Percentile</th><th>Band</th>
+            </tr>
+            {chem_rows}
+        </table>
+        <p style="font-size:.9em;color:#666">Bottom 25% = lower than most of this population;
+           Middle 50% = typical; Top 25% = higher than most. This is a descriptive comparison,
+           not a causal claim.</p>
+    </section>"""
+
     # ---- Assemble final HTML ----
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -1837,6 +2068,8 @@ def generate_html_report(results, importance_df, suffix="", label="All Water Typ
     </table>
     <img src="data:image/png;base64,{images['distribution']}" alt="Distribution">
 </section>
+
+{sample_focus_sec}
 
 <section>
     <h2>Model Performance</h2>
@@ -2106,11 +2339,14 @@ def print_crash_driver_summary(results, importance_df, label="All Water Types"):
 # PIPELINE RUNNER
 # =============================================================================
 def run_pipeline(df, water_type_filter=None, suffix="", label="All Water Types",
-                 combined_mode=False):
+                 combined_mode=False, focus_sample=None):
     """Run the full ML pipeline for a given water type filter.
 
     When combined_mode=True, one model is trained on all data (with water type
     as a feature) but findings are split and reported per water type.
+
+    focus_sample: optional Sample ID / Analysis ID / Tank ID to highlight in the
+    HTML report against this population.
     """
 
     # Filter by water type if specified
@@ -2127,7 +2363,7 @@ def run_pipeline(df, water_type_filter=None, suffix="", label="All Water Types",
 
     # Preprocess
     print(f"\n[Preprocessing — {label}]")
-    X, y, feature_names, water_types = preprocess_data(df_filtered)
+    X, y, feature_names, water_types, meta = preprocess_data(df_filtered)
     if X is None:
         return
 
@@ -2138,6 +2374,7 @@ def run_pipeline(df, water_type_filter=None, suffix="", label="All Water Types",
     # Store water type info for combined-mode reporting
     results['water_types'] = water_types
     results['combined_mode'] = combined_mode
+    results['meta'] = meta
 
     # SHAP analysis
     print(f"\n[SHAP Analysis — {label}]")
@@ -2152,5 +2389,8 @@ def run_pipeline(df, water_type_filter=None, suffix="", label="All Water Types",
 
     # Generate HTML report
     print(f"\n[HTML Report — {label}]")
-    report_path = generate_html_report(results, importance_df, suffix=suffix, label=label)
+    report_path = generate_html_report(
+        results, importance_df, suffix=suffix, label=label,
+        focus_sample=focus_sample,
+    )
     return report_path

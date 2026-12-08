@@ -21,6 +21,9 @@ DATA_DIR = REPO_ROOT  # master.csv lives at the root, alongside ATI uploads
 # Shared Google Sheet — all colleagues read/write the same sheet
 # -----------------------------------------------------------------------------
 SHARED_SPREADSHEET_ID = "1IU_axH5in3v1eA8wt1nRM6rXGfRgykDov6XQ8Dc9MKo"
+SHARED_SPREADSHEET_URL = (
+    f"https://docs.google.com/spreadsheets/d/{SHARED_SPREADSHEET_ID}"
+)
 
 # -----------------------------------------------------------------------------
 # Credentials

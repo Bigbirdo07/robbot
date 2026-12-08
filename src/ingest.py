@@ -148,25 +148,70 @@ def extract_spreadsheet_id(url_or_id: str) -> str:
 # =============================================================================
 # CSV parsing
 # =============================================================================
-def parse_ati_csv(filepath: str) -> dict:
-    """Parse an ATI analysis CSV and return a flat dict keyed by master-sheet columns."""
-    data: dict = {col: "" for col in ELEMENT_COLUMNS}
+def _decode_ati_text(data: bytes) -> str:
+    """
+    Decode ATI CSV bytes.
 
-    with open(filepath, "r", encoding="utf-8") as f:
-        rows = list(csv.reader(f))
+    Newer ATI exports often use Windows-1252 / Latin-1 (degree °, micro µ in
+    unit columns). Older exports are UTF-8. Try UTF-8 first, then fall back.
+    """
+    for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    # Last resort: never raise on decode; replace undecodable bytes.
+    return data.decode("utf-8", errors="replace")
 
-    # Header row pattern:
-    #   Line 1: User,Tank ID,Analysis ID,Date,...
-    #   Line 2: Marta Gomez-Chiarri,87836,283369,...
+
+def _detect_ati_delimiter(text: str) -> str:
+    """ATI exports are either comma-separated or semicolon-separated."""
+    first_line = text.splitlines()[0] if text else ""
+    # Count separators outside of a naive first-line scan. Semicolon exports
+    # typically look like: "User";"Tank ID";"Analysis ID";"Date"
+    if first_line.count(";") > first_line.count(","):
+        return ";"
+    return ","
+
+
+def _cell_to_str(value) -> str:
+    """Normalize Excel/CSV cell values to plain strings for parsing."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, float):
+        # Tank / Analysis IDs often arrive as 87836.0 from Excel.
+        if value.is_integer():
+            return str(int(value))
+        return str(value)
+    if isinstance(value, int):
+        return str(value)
+    return str(value).strip()
+
+
+def _parse_ati_rows(rows: list[list[str]]) -> dict:
+    """Turn parsed CSV/Excel rows into a master-sheet dict."""
+    parsed: dict = {col: "" for col in ELEMENT_COLUMNS}
+
+    # Header pattern:
+    #   Row 0: User, Tank ID, Analysis ID, Date, ...
+    #   Row 1: Marta Gomez-Chiarri, 87836, 283369, ...
     if len(rows) > 1:
         values = rows[1]
         if len(values) > 1:
-            data["ATI Tank ID number"] = values[1].strip()
+            parsed["ATI Tank ID number"] = values[1].strip()
         if len(values) > 2:
-            data["ATI Analysis ID Number"] = values[2].strip()
+            parsed["ATI Analysis ID Number"] = values[2].strip()
 
-    # Element rows start at row 5 (after "Element,Symbol,Value,..." header)
-    for row in rows[4:]:
+    # Element block starts after the "Element,Symbol,Value,..." header row.
+    start = 4
+    for i, row in enumerate(rows):
+        if row and row[0].strip().lower() == "element":
+            start = i + 1
+            break
+
+    for row in rows[start:]:
         if len(row) < 3:
             continue
         element_name = row[0].strip()
@@ -175,36 +220,77 @@ def parse_ati_csv(filepath: str) -> dict:
         value = raw_value.replace(",", ".") if raw_value else "0.00"
         col_name = ELEMENT_MAP.get(element_name)
         if col_name:
-            data[col_name] = value
-
-    return data
-
-
-def parse_ati_csv_bytes(data: bytes, filename: str = "<upload>") -> dict:
-    """Parse an ATI CSV from raw bytes (for Streamlit file uploads)."""
-    import io
-    text = data.decode("utf-8")
-    rows = list(csv.reader(io.StringIO(text)))
-
-    parsed: dict = {col: "" for col in ELEMENT_COLUMNS}
-    if len(rows) > 1:
-        values = rows[1]
-        if len(values) > 1:
-            parsed["ATI Tank ID number"] = values[1].strip()
-        if len(values) > 2:
-            parsed["ATI Analysis ID Number"] = values[2].strip()
-
-    for row in rows[4:]:
-        if len(row) < 3:
-            continue
-        element_name = row[0].strip()
-        raw_value = row[2].strip()
-        value = raw_value.replace(",", ".") if raw_value else "0.00"
-        col_name = ELEMENT_MAP.get(element_name)
-        if col_name:
             parsed[col_name] = value
 
     return parsed
+
+
+def _rows_from_ati_csv_bytes(data: bytes) -> list[list[str]]:
+    import io
+
+    text = _decode_ati_text(data)
+    delimiter = _detect_ati_delimiter(text)
+    return list(csv.reader(io.StringIO(text), delimiter=delimiter))
+
+
+def _rows_from_ati_xlsx_bytes(data: bytes) -> list[list[str]]:
+    """Read the first sheet of an ATI .xlsx export into string rows."""
+    import io
+
+    try:
+        import openpyxl
+    except ImportError as e:
+        raise ImportError(
+            "Excel (.xlsx) support requires openpyxl. "
+            "Install it with: pip install openpyxl"
+        ) from e
+
+    wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+    try:
+        ws = wb.active
+        rows: list[list[str]] = []
+        for row in ws.iter_rows(values_only=True):
+            rows.append([_cell_to_str(cell) for cell in row])
+        return rows
+    finally:
+        wb.close()
+
+
+def parse_ati_file(filepath: str) -> dict:
+    """Parse an ATI analysis CSV or Excel (.xlsx) file."""
+    with open(filepath, "rb") as f:
+        return parse_ati_file_bytes(f.read(), filename=os.path.basename(filepath))
+
+
+def parse_ati_csv(filepath: str) -> dict:
+    """Backward-compatible alias for parse_ati_file()."""
+    return parse_ati_file(filepath)
+
+
+def parse_ati_file_bytes(data: bytes, filename: str = "<upload>") -> dict:
+    """
+    Parse an ATI CSV or Excel upload.
+
+    Supported:
+      - .csv  (comma or semicolon; UTF-8 or Latin-1/cp1252)
+      - .xlsx (ATI Excel export; same table layout as CSV)
+    """
+    ext = os.path.splitext(filename)[1].lower()
+    if ext in (".xlsx", ".xlsm"):
+        rows = _rows_from_ati_xlsx_bytes(data)
+    elif ext in (".xls",):
+        raise ValueError(
+            "Old Excel .xls is not supported. Re-save as .xlsx or .csv and try again."
+        )
+    else:
+        # Default / .csv / unknown text exports
+        rows = _rows_from_ati_csv_bytes(data)
+    return _parse_ati_rows(rows)
+
+
+def parse_ati_csv_bytes(data: bytes, filename: str = "<upload>") -> dict:
+    """Backward-compatible alias for parse_ati_file_bytes()."""
+    return parse_ati_file_bytes(data, filename=filename)
 
 
 # =============================================================================

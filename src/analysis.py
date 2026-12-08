@@ -42,6 +42,7 @@ def run_crash_analysis(
     choice: WaterChoice = "combined",
     df: Optional[pd.DataFrame] = None,
     output_dir: Optional[str] = None,
+    focus_sample: Optional[str] = None,
 ) -> AnalysisResult:
     """
     Run the ML pipeline end-to-end.
@@ -54,6 +55,8 @@ def run_crash_analysis(
             - "combined":  one model on all data, findings split by water type
         df: optional pre-fetched DataFrame. If None, fetches from Google Sheets.
         output_dir: where HTML reports + PNGs are written. Defaults to ./reports/.
+        focus_sample: optional Sample / Analysis / Tank ID to compare against
+            the report population in the HTML output.
 
     Returns:
         AnalysisResult with paths to the generated HTML report(s).
@@ -76,11 +79,13 @@ def run_crash_analysis(
                 )
 
         result = AnalysisResult(n_rows_used=len(df))
+        focus = (focus_sample or "").strip() or None
 
         if choice == "cultured":
             path = crash_engine.run_pipeline(
                 df, water_type_filter="Cultured",
                 suffix="_cultured", label="Cultured Water",
+                focus_sample=focus,
             )
             if path:
                 result.report_paths.append(path)
@@ -90,6 +95,7 @@ def run_crash_analysis(
             path = crash_engine.run_pipeline(
                 df, water_type_filter="Incoming",
                 suffix="_incoming", label="Incoming Water",
+                focus_sample=focus,
             )
             if path:
                 result.report_paths.append(path)
@@ -102,6 +108,7 @@ def run_crash_analysis(
             ]:
                 path = crash_engine.run_pipeline(
                     df, water_type_filter=filt, suffix=suffix, label=label,
+                    focus_sample=focus,
                 )
                 if path:
                     result.report_paths.append(path)
@@ -111,6 +118,7 @@ def run_crash_analysis(
             path = crash_engine.run_pipeline(
                 df, water_type_filter=None, suffix="_combined",
                 label="Combined Analysis", combined_mode=True,
+                focus_sample=focus,
             )
             if path:
                 result.report_paths.append(path)
@@ -134,3 +142,56 @@ def water_type_counts(df: pd.DataFrame) -> dict[str, int]:
         "Incoming": int(counts.get("Incoming", 0)),
         "Total": int(len(df)),
     }
+
+
+def focus_sample_options(
+    df: pd.DataFrame,
+    choice: WaterChoice = "combined",
+) -> list[dict]:
+    """
+    Build selectable focus-sample options from labelled rows.
+
+    Returns list of dicts: {value, label} where value is Analysis ID (preferred)
+    or Sample ID. Filtered to the water-type slice implied by `choice` when
+    relevant (cultured/incoming). For "both"/"combined", all labelled rows.
+    """
+    if df is None or df.empty:
+        return []
+
+    work = df.copy()
+    if "Run Quality" in work.columns:
+        rq = pd.to_numeric(work["Run Quality"].astype(str).str.strip(), errors="coerce")
+        work = work.loc[rq.notna()].copy()
+        work["_rq"] = rq.loc[work.index].astype(int)
+    else:
+        return []
+
+    if choice == "cultured" and "Water Types Submitted" in work.columns:
+        work = work[
+            work["Water Types Submitted"].astype(str).str.strip() == "Cultured"
+        ]
+    elif choice == "incoming" and "Water Types Submitted" in work.columns:
+        work = work[
+            work["Water Types Submitted"].astype(str).str.strip() == "Incoming"
+        ]
+
+    options: list[dict] = []
+    seen = set()
+    for _, row in work.iterrows():
+        aid = str(row.get("ATI Analysis ID Number", "") or "").strip()
+        sid = str(row.get("Sample ID", "") or "").strip()
+        tank = str(row.get("ATI Tank ID number", "") or "").strip()
+        wtype = str(row.get("Water Types Submitted", "") or "").strip()
+        value = aid or sid or tank
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        bits = [f"Analysis {aid}" if aid else None,
+                f"Sample {sid}" if sid else None,
+                f"RQ {int(row['_rq'])}",
+                wtype or None]
+        label = " · ".join(b for b in bits if b)
+        options.append({"value": value, "label": label})
+
+    options.sort(key=lambda o: o["label"])
+    return options

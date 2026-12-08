@@ -51,9 +51,10 @@ def render_sidebar():
         )
 
     st.sidebar.divider()
-    st.sidebar.caption(f"Shared sheet ID:\n`{config.SHARED_SPREADSHEET_ID}`")
-    sheet_url = f"https://docs.google.com/spreadsheets/d/{config.SHARED_SPREADSHEET_ID}"
-    st.sidebar.markdown(f"[Open in Google Sheets ↗]({sheet_url})")
+    st.sidebar.caption("Shared Google Sheet")
+    st.sidebar.caption(f"ID:\n`{config.SHARED_SPREADSHEET_ID}`")
+    st.sidebar.caption(f"URL:\n`{config.SHARED_SPREADSHEET_URL}`")
+    st.sidebar.markdown(f"[Open in Google Sheets ↗]({config.SHARED_SPREADSHEET_URL})")
 
 
 # -----------------------------------------------------------------------------
@@ -62,8 +63,9 @@ def render_sidebar():
 def tab_upload():
     st.header("Upload ATI water analysis")
     st.caption(
-        "Drag in one or more `analysis-*.csv` files from ATI. Each file is parsed, "
-        "appended to your local `master.csv`, and synced to the shared Google Sheet."
+        "Drag in one or more `analysis-*.csv` or `analysis-*.xlsx` files from ATI. "
+        "Each file is parsed, appended to your local `master.csv`, and synced to the "
+        "shared Google Sheet."
     )
 
     if not config.credentials_exist():
@@ -73,20 +75,24 @@ def tab_upload():
         )
 
     uploads = st.file_uploader(
-        "ATI CSV files",
-        type=["csv"],
+        "ATI analysis files",
+        type=["csv", "xlsx"],
         accept_multiple_files=True,
-        help="Files starting with 'analysis-' from ATI.",
+        help="CSV or Excel (.xlsx) exports from ATI (usually named analysis-*).",
     )
 
     if not uploads:
-        st.info("No files queued. Drag CSVs above to begin.")
+        st.info("No files queued. Drag CSV or Excel (.xlsx) files above to begin.")
         return
 
     sync_to_sheet = st.checkbox(
-        "Also sync each row to the shared Google Sheet",
+        "Also sync to the shared Google Sheet after uploads finish",
         value=config.credentials_exist(),
         disabled=not config.credentials_exist(),
+        help=(
+            "Files are saved locally first, then pushed to Google Sheets in one batch. "
+            "This avoids rate-limit failures when uploading many files."
+        ),
     )
 
     if not st.button("Process uploads", type="primary"):
@@ -95,42 +101,49 @@ def tab_upload():
     progress = st.progress(0.0)
     status = st.empty()
     log_lines = []
+    parsed_ok = 0
 
+    # 1) Parse + append locally for every file (fast, no Google API).
     for i, upload in enumerate(uploads, start=1):
         try:
-            data = ingest.parse_ati_csv_bytes(upload.getvalue(), upload.name)
+            data = ingest.parse_ati_file_bytes(upload.getvalue(), upload.name)
         except Exception as e:
             log_lines.append(f"❌ **{upload.name}** — parse failed: `{e}`")
             progress.progress(i / len(uploads))
+            status.markdown("\n\n".join(log_lines[-8:]))
             continue
 
         tank = data.get("ATI Tank ID number") or "—"
         analysis_id = data.get("ATI Analysis ID Number") or "—"
         salinity = data.get("Salinity") or "—"
 
-        # Append to local master.csv
         added, msg = ingest.append_to_master(data)
         prefix = "✅" if added else "↩️"
         log_lines.append(
             f"{prefix} **{upload.name}** — Tank `{tank}`, Analysis `{analysis_id}`, "
             f"Salinity `{salinity}`. {msg}"
         )
-
-        # Sync to Google Sheet
-        if sync_to_sheet and config.credentials_exist():
-            try:
-                result = ingest.sync_single_row_to_sheet(data)
-                log_lines.append(
-                    f"&nbsp;&nbsp;&nbsp;↳ Synced to **{result.spreadsheet_title}** "
-                    f"(matched with Hatchery_con: {result.matched}, unmatched: {result.unmatched})"
-                )
-            except ingest.CredentialsMissing as e:
-                log_lines.append(f"&nbsp;&nbsp;&nbsp;↳ ⚠️ Sync skipped: {e}")
-            except Exception as e:
-                log_lines.append(f"&nbsp;&nbsp;&nbsp;↳ ❌ Sync failed: `{e}`")
-
+        parsed_ok += 1
         progress.progress(i / len(uploads))
         status.markdown("\n\n".join(log_lines[-8:]))
+
+    # 2) One batched Google Sheets sync at the end (avoids per-file API storms).
+    if sync_to_sheet and config.credentials_exist() and parsed_ok:
+        status.markdown("Syncing local `master.csv` to Google Sheets in one batch…")
+        try:
+            result = ingest.sync_master_to_sheet()
+            log_lines.append(
+                f"📤 **Sheet sync:** {result.summary()} "
+                f"(spreadsheet: **{result.spreadsheet_title}**)"
+            )
+        except ingest.CredentialsMissing as e:
+            log_lines.append(f"⚠️ Sheet sync skipped: {e}")
+        except Exception as e:
+            log_lines.append(
+                f"❌ Sheet sync failed: `{e}`. "
+                "Your files are still in local `master.csv` — use "
+                "**Master sheet → Sync local master.csv → Sheet** to retry."
+            )
 
     progress.empty()
     status.empty()
@@ -193,7 +206,9 @@ def tab_master():
         cols[3].metric("Incoming", int(wt.get("Incoming", 0)))
 
     st.divider()
-    st.dataframe(df, use_container_width=True, height=560)
+    # Force string columns so mixed blank/number cells don't break Streamlit's Arrow renderer.
+    display_df = df.astype(str).replace({"nan": "", "None": ""})
+    st.dataframe(display_df, use_container_width=True, height=560)
 
     csv_bytes = df.to_csv(index=False).encode("utf-8")
     st.download_button(
@@ -256,12 +271,33 @@ def tab_analysis():
     }
     choice_key = label_to_key[choice_label]
 
+    focus_options = analysis.focus_sample_options(df, choice=choice_key)
+    focus_sample = None
+    if focus_options:
+        focus_labels = ["None — population report only"] + [o["label"] for o in focus_options]
+        focus_values = [None] + [o["value"] for o in focus_options]
+        picked = st.selectbox(
+            "Focus sample (optional)",
+            options=list(range(len(focus_labels))),
+            format_func=lambda i: focus_labels[i],
+            help=(
+                "Pick one labelled sample to show where it sits versus this report's "
+                "population (percentiles on top chemicals). Leave as None for the "
+                "standard cohort-only report."
+            ),
+        )
+        focus_sample = focus_values[picked]
+    else:
+        st.caption("No labelled samples available yet for a focus comparison.")
+
     if not st.button("Run analysis", type="primary"):
         return
 
     with st.spinner("Training models, computing SHAP values, and generating reports…"):
         try:
-            result = analysis.run_crash_analysis(choice=choice_key, df=df)
+            result = analysis.run_crash_analysis(
+                choice=choice_key, df=df, focus_sample=focus_sample,
+            )
         except Exception as e:
             st.error(f"Analysis failed: {e}")
             return
@@ -323,11 +359,11 @@ def tab_settings():
     st.divider()
     st.subheader("Shared Google Sheet")
     st.caption("All colleagues read and write the same sheet — defined in `src/config.py`.")
+    st.markdown("**Sheet ID**")
     st.code(config.SHARED_SPREADSHEET_ID, language="text")
-    st.markdown(
-        f"[Open the shared sheet ↗](https://docs.google.com/spreadsheets/d/"
-        f"{config.SHARED_SPREADSHEET_ID})"
-    )
+    st.markdown("**Sheet URL**")
+    st.code(config.SHARED_SPREADSHEET_URL, language="text")
+    st.markdown(f"[Open the shared sheet ↗]({config.SHARED_SPREADSHEET_URL})")
 
     st.divider()
     st.subheader("Local files")
